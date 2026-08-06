@@ -130,10 +130,11 @@ vi.mock("./runtime.js", async (importOriginal) => {
   };
 });
 
-function hello(options: GatewayClientOptions | undefined) {
+const NODE_PROTOCOL_FEATURES_UPDATE_METHOD = "node.protocolFeatures.update";
+function hello(options: GatewayClientOptions | undefined, methods: string[] = []) {
   options?.onHelloOk?.({
-    protocol: 1,
-    features: { methods: [], events: [] },
+    protocol: 4,
+    features: { methods, events: [] },
   } as unknown as Parameters<NonNullable<GatewayClientOptions["onHelloOk"]>>[0]);
 }
 
@@ -410,12 +411,75 @@ describe("node-host session envelope negotiation", () => {
     await waitForProtocolFeaturesNegotiation(client);
   });
 
-  it("preserves absent envelopes only after an old gateway is confirmed", async () => {
+  it("negotiates authoritative envelopes when the incomplete hello omits the supported method", async () => {
+    const { options, client } = await startFakeNodeHost();
+
+    hello(options);
+    await waitForProtocolFeaturesNegotiation(client);
+    options?.onEvent?.({
+      type: "event",
+      event: "node.invoke.request",
+      payload: {
+        id: "invoke-authoritative",
+        nodeId: "node-1",
+        command: "system.run",
+        paramsJSON: '{"sessionKey":"agent:main:legacy-nested"}',
+      },
+    });
+
+    await vi.waitFor(() => expect(mocks.activeRuntime.invoke).toHaveBeenCalledOnce());
+    expect(client?.request).toHaveBeenCalledWith(NODE_PROTOCOL_FEATURES_UPDATE_METHOD, {
+      features: ["node-invoke-session-key-envelope-v1"],
+    });
+    const payload = mocks.activeRuntime.invoke.mock.calls[0]?.[0];
+    expect(payload).toEqual(
+      expect.objectContaining({
+        id: "invoke-authoritative",
+        sessionKey: null,
+        paramsJSON: '{"sessionKey":"agent:main:legacy-nested"}',
+      }),
+    );
+  });
+
+  it("downgrades only after the exact unknown-method response", async () => {
     const { options, client } = await startFakeNodeHost();
     client?.request.mockRejectedValueOnce(
       new GatewayClientRequestError({
         code: "INVALID_REQUEST",
         message: "unknown method: node.protocolFeatures.update",
+      }),
+    );
+
+    hello(options);
+    await waitForProtocolFeaturesNegotiation(client);
+    options?.onEvent?.({
+      type: "event",
+      event: "node.invoke.request",
+      payload: {
+        id: "invoke-legacy",
+        nodeId: "node-1",
+        command: "system.run",
+        paramsJSON: '{"sessionKey":"agent:main:legacy-nested"}',
+      },
+    });
+
+    await vi.waitFor(() => expect(mocks.activeRuntime.invoke).toHaveBeenCalledOnce());
+    const payload = mocks.activeRuntime.invoke.mock.calls[0]?.[0];
+    expect(payload).toEqual(
+      expect.objectContaining({
+        id: "invoke-legacy",
+        paramsJSON: '{"sessionKey":"agent:main:legacy-nested"}',
+      }),
+    );
+    expect(payload && Object.hasOwn(payload, "sessionKey")).toBe(false);
+  });
+
+  it("keeps authorization failures authoritative", async () => {
+    const { options, client } = await startFakeNodeHost();
+    client?.request.mockRejectedValueOnce(
+      new GatewayClientRequestError({
+        code: "INVALID_REQUEST",
+        message: "unauthorized role: node",
       }),
     );
 
@@ -434,7 +498,12 @@ describe("node-host session envelope negotiation", () => {
 
     await vi.waitFor(() => expect(mocks.activeRuntime.invoke).toHaveBeenCalledOnce());
     const payload = mocks.activeRuntime.invoke.mock.calls[0]?.[0];
-    expect(payload && Object.hasOwn(payload, "sessionKey")).toBe(false);
+    expect(payload).toEqual(
+      expect.objectContaining({
+        id: "invoke-legacy",
+        sessionKey: null,
+      }),
+    );
   });
 
   it("renegotiates authoritative envelopes after reconnecting from an old gateway", async () => {
@@ -447,6 +516,7 @@ describe("node-host session envelope negotiation", () => {
     );
 
     hello(options);
+    await waitForProtocolFeaturesNegotiation(client);
     options?.onEvent?.({
       type: "event",
       event: "node.invoke.request",
@@ -460,6 +530,9 @@ describe("node-host session envelope negotiation", () => {
     expect(Object.hasOwn(mocks.activeRuntime.invoke.mock.calls[0]?.[0] ?? {}, "sessionKey")).toBe(
       false,
     );
+    expect(
+      client?.request.mock.calls.filter(([method]) => method === "node.protocolFeatures.update"),
+    ).toHaveLength(1);
 
     options?.onClose?.(1000, "old gateway closed");
     const resolveNegotiation = deferNegotiation(client);

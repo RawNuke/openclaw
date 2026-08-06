@@ -110,27 +110,15 @@ function handleNodeHostReconnectPaused(
   exit(1);
 }
 
-function isUnsupportedNodePluginToolsUpdateError(error: unknown): boolean {
-  return (
-    error instanceof GatewayClientRequestError &&
-    error.gatewayCode === "INVALID_REQUEST" &&
-    error.message.includes("unknown method: node.pluginTools.update")
-  );
-}
+const NODE_PLUGIN_TOOLS_UPDATE_METHOD = "node.pluginTools.update";
+const NODE_PROTOCOL_FEATURES_UPDATE_METHOD = "node.protocolFeatures.update";
+const NODE_SKILLS_UPDATE_METHOD = "node.skills.update";
 
-function isUnsupportedNodeSkillsUpdateError(error: unknown): boolean {
+function isExactUnknownMethodError(error: unknown, method: string): boolean {
   return (
     error instanceof GatewayClientRequestError &&
     error.gatewayCode === "INVALID_REQUEST" &&
-    error.message.includes("unknown method: node.skills.update")
-  );
-}
-
-function isUnsupportedNodeProtocolFeaturesUpdateError(error: unknown): boolean {
-  return (
-    error instanceof GatewayClientRequestError &&
-    error.gatewayCode === "INVALID_REQUEST" &&
-    error.message.includes("unknown method: node.protocolFeatures.update")
+    error.message === `unknown method: ${method}`
   );
 }
 
@@ -140,42 +128,30 @@ async function negotiateNodeInvokeSessionEnvelope(
   client: GatewayClient,
 ): Promise<NodeInvokeSessionEnvelopeMode> {
   try {
-    await client.request("node.protocolFeatures.update", {
+    await client.request(NODE_PROTOCOL_FEATURES_UPDATE_METHOD, {
       features: [NODE_INVOKE_SESSION_KEY_ENVELOPE_PROTOCOL_FEATURE],
     });
     return "authoritative";
   } catch (error) {
-    if (isUnsupportedNodeProtocolFeaturesUpdateError(error)) {
+    if (isExactUnknownMethodError(error, NODE_PROTOCOL_FEATURES_UPDATE_METHOD)) {
       return "legacy";
     }
     writeStderrLine(`node host protocol feature publish failed: ${String(error)}`);
-    // Only a confirmed unknown-method response enables the legacy nested field.
-    // Other failures keep omitted envelopes fail-closed while the connection lives.
+    // Authorization and transport failures must not enable legacy attribution.
     return "authoritative";
   }
 }
 
-async function publishNodePluginTools(client: GatewayClient, tools: unknown[]): Promise<void> {
-  try {
-    await client.request("node.pluginTools.update", { tools });
-  } catch (error) {
-    if (isUnsupportedNodePluginToolsUpdateError(error)) {
-      return;
-    }
-    writeStderrLine(`node host plugin tool publish failed: ${String(error)}`);
-  }
-}
+type NodeOptionalPublicationMethod =
+  | typeof NODE_PLUGIN_TOOLS_UPDATE_METHOD
+  | typeof NODE_SKILLS_UPDATE_METHOD;
 
-async function publishNodeSkills(client: GatewayClient, skills: unknown[]): Promise<void> {
-  try {
-    await client.request("node.skills.update", { skills });
-  } catch (error) {
-    if (isUnsupportedNodeSkillsUpdateError(error)) {
-      return;
-    }
-    writeStderrLine(`node host skill publish failed: ${String(error)}`);
-  }
-}
+type NodeOptionalPublicationState = {
+  status: "unknown" | "supported" | "unsupported";
+  hasPending: boolean;
+  pendingParams?: unknown;
+  inFlight?: Promise<void>;
+};
 
 async function resolveNodeHostGatewayCredentials(params: {
   config: OpenClawConfig;
@@ -256,6 +232,10 @@ export async function runNodeHost(opts: NodeHostRunOptions): Promise<void> {
   let inventory: NodeHostInventory = preparedRuntime.initialInventory;
   let gatewayHelloReceived = false;
   let gatewayConnectionGeneration = 0;
+  let optionalPublicationStates = new Map<
+    NodeOptionalPublicationMethod,
+    NodeOptionalPublicationState
+  >();
   let nodeInvokeSessionEnvelopeMode =
     Promise.resolve<NodeInvokeSessionEnvelopeMode>("authoritative");
   let nodeInvokeSessionEnvelopeNegotiationComplete = true;
@@ -288,14 +268,81 @@ export async function runNodeHost(opts: NodeHostRunOptions): Promise<void> {
     });
   };
 
+  const queueOptionalPublication = (
+    method: NodeOptionalPublicationMethod,
+    params: unknown,
+    label: string,
+  ): void => {
+    if (!gatewayHelloReceived) {
+      return;
+    }
+    const connectionGeneration = gatewayConnectionGeneration;
+    let state = optionalPublicationStates.get(method);
+    if (!state) {
+      state = { status: "unknown", hasPending: false };
+      optionalPublicationStates.set(method, state);
+    }
+    if (state.status === "unsupported") {
+      return;
+    }
+    state.pendingParams = params;
+    state.hasPending = true;
+    if (state.inFlight) {
+      return;
+    }
+    const publish = async () => {
+      while (state.hasPending && state.status !== "unsupported") {
+        if (connectionGeneration !== gatewayConnectionGeneration) {
+          return;
+        }
+        const nextParams = state.pendingParams;
+        state.pendingParams = undefined;
+        state.hasPending = false;
+        try {
+          await client.request(method, nextParams);
+          state.status = "supported";
+        } catch (error) {
+          if (isExactUnknownMethodError(error, method)) {
+            state.status = "unsupported";
+            state.pendingParams = undefined;
+            state.hasPending = false;
+          } else {
+            writeStderrLine(`node host ${label} publish failed: ${String(error)}`);
+          }
+        }
+      }
+    };
+    const inFlight = publish().finally(() => {
+      if (state.inFlight === inFlight) {
+        state.inFlight = undefined;
+        if (
+          state.hasPending &&
+          state.status !== "unsupported" &&
+          gatewayHelloReceived &&
+          connectionGeneration === gatewayConnectionGeneration
+        ) {
+          const pendingParams = state.pendingParams;
+          state.pendingParams = undefined;
+          state.hasPending = false;
+          queueOptionalPublication(method, pendingParams, label);
+        }
+      }
+    });
+    state.inFlight = inFlight;
+  };
+
   const publishInventory = () => {
     if (!gatewayHelloReceived) {
       return;
     }
     if (inventory.skills) {
-      void publishNodeSkills(client, inventory.skills);
+      queueOptionalPublication(NODE_SKILLS_UPDATE_METHOD, { skills: inventory.skills }, "skill");
     }
-    void publishNodePluginTools(client, inventory.pluginTools);
+    queueOptionalPublication(
+      NODE_PLUGIN_TOOLS_UPDATE_METHOD,
+      { tools: inventory.pluginTools },
+      "plugin tool",
+    );
   };
 
   const client = new GatewayClient({
@@ -383,13 +430,14 @@ export async function runNodeHost(opts: NodeHostRunOptions): Promise<void> {
         envelopeModeAtReceipt,
       );
     },
-    onHelloOk: () => {
+    onHelloOk: (_hello) => {
       writeStderrLine(`node host gateway connected: ${url}`);
       gatewayConnectionGeneration += 1;
       const connectionGeneration = gatewayConnectionGeneration;
       nodeInvokeEventDispatchByInvokeId.clear();
       queuedNodeInvokeCancellations.clear();
       gatewayHelloReceived = true;
+      optionalPublicationStates = new Map();
       nodeInvokeSessionEnvelopeNegotiationComplete = false;
       nodeInvokeSessionEnvelopeMode = negotiateNodeInvokeSessionEnvelope(client).then((mode) => {
         if (connectionGeneration === gatewayConnectionGeneration) {
@@ -418,6 +466,7 @@ export async function runNodeHost(opts: NodeHostRunOptions): Promise<void> {
       nodeInvokeEventDispatchByInvokeId.clear();
       queuedNodeInvokeCancellations.clear();
       gatewayHelloReceived = false;
+      optionalPublicationStates.clear();
       nodeInvokeSessionEnvelopeMode = Promise.resolve("authoritative");
       nodeInvokeSessionEnvelopeNegotiationComplete = true;
       activeRuntime.cancelAll();
@@ -432,6 +481,7 @@ export async function runNodeHost(opts: NodeHostRunOptions): Promise<void> {
     },
     onManifestChanged: (manifest) => {
       gatewayHelloReceived = false;
+      optionalPublicationStates.clear();
       client.updateNodeManifest(manifest);
     },
   });
