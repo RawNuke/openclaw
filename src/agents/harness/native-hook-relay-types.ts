@@ -69,8 +69,6 @@ export type NativeHookRelayProcessResponse = {
 export type NativeHookRelayRegistration = {
   relayId: string;
   provider: NativeHookRelayProvider;
-  generationMismatchGraceExpiresAtMs?: number;
-  generationMismatchGraceAcceptedGeneration?: string;
   agentId?: string;
   sessionId: string;
   sessionKey?: string;
@@ -90,6 +88,16 @@ export type NativeHookRelayRegistration = {
   }) => void | Promise<void>;
 };
 
+/**
+ * The routing facts one attempt owns on a registration that outlives it. Everything
+ * absent here is worker-scoped and frozen: the relay id, generation, provider, and
+ * allowed events are named by hook commands frozen into already-spawned workers.
+ */
+export type NativeHookRelayAttemptBinding = Pick<
+  RegisterNativeHookRelayParams,
+  "runId" | "config" | "channelId" | "requester" | "approvalContext" | "signal"
+>;
+
 export type NativeHookRelayRegistrationHandle = NativeHookRelayRegistration & {
   generation?: string;
   shouldRelayEvent: (event: NativeHookRelayEvent) => boolean;
@@ -99,6 +107,13 @@ export type NativeHookRelayRegistrationHandle = NativeHookRelayRegistration & {
     options?: NativeHookRelayCommandForEventOptions,
   ) => string;
   renew: (ttlMs?: number) => void;
+  /**
+   * Re-points a live registration at the next attempt in place. Re-registering the
+   * same relay id instead would cancel the pending worker approvals and drop the
+   * allow-always window that `unregisterNativeHookRelay` clears. Returns false when
+   * this registration is no longer the live one, so the holder can repair it.
+   */
+  rebindAttempt: (binding: NativeHookRelayAttemptBinding) => boolean;
   unregister: () => void;
 };
 
@@ -106,7 +121,6 @@ export type RegisterNativeHookRelayParams = {
   provider: NativeHookRelayProvider;
   relayId?: string;
   generation?: string;
-  generationMismatchGraceMs?: number;
   agentId?: string;
   sessionId: string;
   sessionKey?: string;

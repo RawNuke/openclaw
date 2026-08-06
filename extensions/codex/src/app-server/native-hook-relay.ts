@@ -2,8 +2,9 @@
  * Bridges Codex native hook callbacks into OpenClaw's native hook relay so
  * app-server tool events can still run OpenClaw policy and diagnostics.
  */
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
+  embeddedAgentLog,
   registerNativeHookRelay,
   type BeforeToolCallFailureDisposition,
   type EmbeddedRunAttemptParams,
@@ -57,11 +58,54 @@ export type CodexNativePreToolUseFailure = {
   durationMs: number;
 };
 
+/**
+ * A ref-counted view of one relay route, scoped to the attempt that acquired it.
+ * `unregister` and `rebindAttempt` are intentionally absent: the route outlives any
+ * single attempt, so a holder drops its own claim instead of ending the route or
+ * re-pointing it at somebody else's attempt.
+ */
+export type CodexNativeHookRelayLease = Omit<
+  NativeHookRelayRegistrationHandle,
+  "unregister" | "rebindAttempt"
+> & {
+  /** Returns the claim's release callback, or undefined when the route cannot be claimed. */
+  acquireChild: (childThreadId: string) => (() => void) | undefined;
+  releaseParent: (options?: { delay?: boolean }) => void;
+};
+
+type CodexNativeHookRelayParams = {
+  options:
+    | {
+        enabled?: boolean;
+        ttlMs?: number;
+        gatewayTimeoutMs?: number;
+        hookTimeoutSec?: number;
+      }
+    | undefined;
+  generation?: string;
+  events: readonly NativeHookRelayEvent[];
+  agentId: string | undefined;
+  sessionId: string;
+  sessionKey: string | undefined;
+  config: EmbeddedRunAttemptParams["config"];
+  runId: string;
+  channelId?: string;
+  requester?: NonNullable<PluginHookToolContext["requester"]>;
+  approvalContext?: Parameters<typeof registerNativeHookRelay>[0]["approvalContext"];
+  attemptTimeoutMs: number;
+  startupTimeoutMs: number;
+  turnStartTimeoutMs: number;
+  loopDetectionPreToolUseRelay: boolean;
+  signal: AbortSignal;
+  onPreToolUseFailure: (failure: CodexNativePreToolUseFailure) => void | Promise<void>;
+};
+
 /** Defers relay unregister so late native hook subprocesses can still resolve. */
-export function scheduleCodexNativeHookRelayUnregister(params: {
-  relay: NativeHookRelayRegistrationHandle;
+function scheduleCodexNativeHookRelayUnregister(params: {
+  relay: Pick<NativeHookRelayRegistrationHandle, "unregister">;
   hookTimeoutSec?: number;
-}): void {
+  beforeUnregister?: () => void;
+}): () => void {
   let pending: { timeout: ReturnType<typeof setTimeout>; unregister: () => void } | undefined;
   const unregister = () => {
     if (!pending) {
@@ -72,6 +116,7 @@ export function scheduleCodexNativeHookRelayUnregister(params: {
     if (!nativeHookRelayUnregisterQueue.delete(current)) {
       return;
     }
+    params.beforeUnregister?.();
     params.relay.unregister();
   };
   const timeout = setTimeout(
@@ -81,6 +126,16 @@ export function scheduleCodexNativeHookRelayUnregister(params: {
   pending = { timeout, unregister };
   nativeHookRelayUnregisterQueue.add(pending);
   timeout.unref();
+  return () => {
+    if (!pending) {
+      return;
+    }
+    const current = pending;
+    pending = undefined;
+    if (nativeHookRelayUnregisterQueue.delete(current)) {
+      clearTimeout(current.timeout);
+    }
+  };
 }
 
 /** Computes the delayed unregister window from Codex's hook timeout. */
@@ -126,64 +181,58 @@ export function emitCodexNativePreToolUseFailureDiagnostic(params: {
 }
 
 /** Registers an OpenClaw native hook relay for a Codex app-server turn. */
-export function createCodexNativeHookRelay(params: {
-  options:
-    | {
-        enabled?: boolean;
-        ttlMs?: number;
-        gatewayTimeoutMs?: number;
-      }
-    | undefined;
-  generation?: string;
-  generationMismatchGraceMs?: number;
-  events: readonly NativeHookRelayEvent[];
-  agentId: string | undefined;
-  sessionId: string;
-  sessionKey: string | undefined;
-  config: EmbeddedRunAttemptParams["config"];
-  runId: string;
-  channelId?: string;
-  requester?: NonNullable<PluginHookToolContext["requester"]>;
-  approvalContext?: Parameters<typeof registerNativeHookRelay>[0]["approvalContext"];
-  attemptTimeoutMs: number;
-  startupTimeoutMs: number;
-  turnStartTimeoutMs: number;
-  loopDetectionPreToolUseRelay: boolean;
-  signal: AbortSignal;
-  onPreToolUseFailure: (failure: CodexNativePreToolUseFailure) => void | Promise<void>;
-}): NativeHookRelayRegistrationHandle | undefined {
+export function createCodexNativeHookRelay(
+  params: CodexNativeHookRelayParams,
+): CodexNativeHookRelayLease | undefined {
   if (params.options?.enabled === false) {
     return undefined;
   }
+  const generation = params.generation?.trim() || randomUUID();
+  const attempt: CodexNativeHookRelayAttempt = { ...params, generation };
+  const relayId = buildCodexNativeHookRelayId({
+    agentId: params.agentId,
+    sessionId: params.sessionId,
+    sessionKey: params.sessionKey,
+    generation,
+  });
+  // A spawned Codex worker keeps the hook command frozen at spawn, and Codex
+  // ignores resume overrides for an already-loaded thread. So the route for one
+  // generation must survive the attempt that created it: the next attempt adopts
+  // it under the same id instead of minting a replacement its workers cannot name.
+  const adoptedLease = codexNativeHookRelayOwners.get(relayId)?.adoptAttempt(attempt);
+  if (adoptedLease) {
+    return adoptedLease;
+  }
+  // No live owner for this generation: the new route claims the map entry itself.
+  return new CodexNativeHookRelayRoute(attempt, relayId).handle;
+}
+
+function registerCodexNativeHookRelay(
+  params: CodexNativeHookRelayAttempt,
+  relayId: string,
+  options: {
+    ttlMs: number;
+    signal: AbortSignal;
+    onPreToolUseFailure: CodexNativeHookRelayParams["onPreToolUseFailure"];
+    // Self-heal re-registration passes the route's frozen surface: workers' hook
+    // commands were installed against it, not the adopting attempt's policy view.
+    allowedEvents?: readonly NativeHookRelayEvent[];
+    preToolUseLoopDetection?: boolean;
+  },
+): NativeHookRelayRegistrationHandle {
   return registerNativeHookRelay({
     provider: "codex",
-    relayId: buildCodexNativeHookRelayId({
-      agentId: params.agentId,
-      sessionId: params.sessionId,
-      sessionKey: params.sessionKey,
-    }),
-    ...(params.generation ? { generation: params.generation } : {}),
-    ...(params.generationMismatchGraceMs
-      ? { generationMismatchGraceMs: params.generationMismatchGraceMs }
-      : {}),
+    relayId,
+    generation: params.generation,
     ...(params.agentId ? { agentId: params.agentId } : {}),
     sessionId: params.sessionId,
     ...(params.sessionKey ? { sessionKey: params.sessionKey } : {}),
-    ...(params.config ? { config: params.config } : {}),
-    runId: params.runId,
-    ...(params.channelId ? { channelId: params.channelId } : {}),
-    ...(params.requester ? { requester: params.requester } : {}),
-    ...(params.approvalContext ? { approvalContext: params.approvalContext } : {}),
-    allowedEvents: params.events,
-    preToolUseLoopDetection: params.loopDetectionPreToolUseRelay,
-    ttlMs: resolveCodexNativeHookRelayTtlMs({
-      explicitTtlMs: params.options?.ttlMs,
-      attemptTimeoutMs: params.attemptTimeoutMs,
-      startupTimeoutMs: params.startupTimeoutMs,
-      turnStartTimeoutMs: params.turnStartTimeoutMs,
-    }),
-    signal: params.signal,
-    onPreToolUseFailure: params.onPreToolUseFailure,
+    ...codexNativeHookRelayAttemptBinding(params),
+    allowedEvents: options.allowedEvents ?? params.events,
+    preToolUseLoopDetection: options.preToolUseLoopDetection ?? params.loopDetectionPreToolUseRelay,
+    ttlMs: options.ttlMs,
+    signal: options.signal,
+    onPreToolUseFailure: options.onPreToolUseFailure,
     command: {
       // Hook relay subprocesses are observational for most tool events; keep
       // them lower priority so they do not compete with the active reply turn.
@@ -192,6 +241,371 @@ export function createCodexNativeHookRelay(params: {
     },
   });
 }
+
+type CodexNativeHookRelayAttempt = CodexNativeHookRelayParams & { generation: string };
+
+/**
+ * One attempt's claim on a route. The claim object is the release token: only the
+ * attempt whose claim is still current may retire it, so a superseded attempt's late
+ * cleanup cannot drop the adopting attempt's claim or unregister its live relay.
+ */
+type CodexNativeHookRelayAttemptClaim = {
+  readonly attempt: CodexNativeHookRelayAttempt;
+  detachAbort: () => void;
+};
+
+/**
+ * The attempt-owned half of a relay registration. Everything omitted here is
+ * worker-scoped and frozen for the route's lifetime, because already-spawned workers
+ * name it through a hook command Codex froze at spawn.
+ */
+function codexNativeHookRelayAttemptBinding(attempt: CodexNativeHookRelayAttempt) {
+  return {
+    runId: attempt.runId,
+    ...(attempt.config ? { config: attempt.config } : {}),
+    ...(attempt.channelId ? { channelId: attempt.channelId } : {}),
+    ...(attempt.requester ? { requester: attempt.requester } : {}),
+    ...(attempt.approvalContext ? { approvalContext: attempt.approvalContext } : {}),
+  };
+}
+
+function resolveCodexNativeHookRelayAttemptTtlMs(attempt: CodexNativeHookRelayAttempt): number {
+  return resolveCodexNativeHookRelayTtlMs({
+    explicitTtlMs: attempt.options?.ttlMs,
+    attemptTimeoutMs: attempt.attemptTimeoutMs,
+    startupTimeoutMs: attempt.startupTimeoutMs,
+    turnStartTimeoutMs: attempt.turnStartTimeoutMs,
+  });
+}
+
+class CodexNativeHookRelayRoute {
+  readonly handle: CodexNativeHookRelayLease;
+
+  private readonly childThreadIds = new Set<string>();
+  private readonly relayId: string;
+  // Replaced only by `bindAttempt`'s self-heal, never by ordinary adoption.
+  private relay: NativeHookRelayRegistrationHandle;
+  private readonly lifetimeAbortController = new AbortController();
+  // At most one attempt claim exists: adoption retires the previous one before
+  // binding the next, so claim accounting can never double-count a parent.
+  private attemptClaim: CodexNativeHookRelayAttemptClaim | undefined;
+  private ttlMs: number;
+  private hookTimeoutSec: number | undefined;
+  // Frozen at construction alongside allowedEvents: workers' spawn-frozen hook
+  // commands were installed against this surface, so a self-heal must restore
+  // it even when the adopting attempt's policy would choose differently.
+  private readonly frozenPreToolUseLoopDetection: boolean;
+  private renewalTimer: ReturnType<typeof setTimeout> | undefined;
+  private cancelPendingUnregister: (() => void) | undefined;
+  private released = false;
+
+  constructor(attempt: CodexNativeHookRelayAttempt, relayId: string) {
+    this.relayId = relayId;
+    this.ttlMs = resolveCodexNativeHookRelayAttemptTtlMs(attempt);
+    this.hookTimeoutSec = attempt.options?.hookTimeoutSec;
+    this.frozenPreToolUseLoopDetection = attempt.loopDetectionPreToolUseRelay;
+    this.relay = registerCodexNativeHookRelay(attempt, relayId, {
+      ttlMs: this.ttlMs,
+      // The registration is worker-scoped: only route release cancels it. Each
+      // attempt layers its own cancellation on top through `bindAttempt`.
+      signal: this.lifetimeAbortController.signal,
+      onPreToolUseFailure: (failure) => this.reportPreToolUseFailure(failure),
+    });
+    // Own the map entry before binding the attempt: an already-aborted attempt
+    // releases the route synchronously, and a released route must evict itself here
+    // instead of leaving a corpse every later attempt would adopt.
+    codexNativeHookRelayOwners.set(relayId, this);
+    this.handle = this.bindAttempt(attempt);
+    // The route now outlives its creating attempt, so its lifetime is only
+    // observable through these transitions; without them a stranded worker and a
+    // healthy one look identical in logs.
+    embeddedAgentLog.debug("Codex native hook relay route registered", {
+      relayId,
+      generation: attempt.generation,
+      runId: attempt.runId,
+    });
+  }
+
+  /**
+   * Re-points a live route at the current attempt without changing its relay id or
+   * re-registering it, and hands that attempt its own lease.
+   */
+  adoptAttempt(attempt: CodexNativeHookRelayAttempt): CodexNativeHookRelayLease | undefined {
+    // Asserts the owner-map invariant `finalizeState` maintains: a released route
+    // always evicts its own entry, so an adoptable owner is always live. Kept as a
+    // fail-closed guard because adopting a corpse silently unclaims every worker.
+    if (this.released) {
+      return undefined;
+    }
+    this.cancelPendingUnregister?.();
+    this.cancelPendingUnregister = undefined;
+    // Adoption supersedes: retiring here keeps the route at one parent claim and
+    // makes the superseded attempt's later `releaseParent` a structural no-op.
+    this.retireAttemptClaim();
+    const lease = this.bindAttempt(attempt);
+    embeddedAgentLog.debug("Codex native hook relay attempt adopted", {
+      relayId: this.relayId,
+      runId: attempt.runId,
+      childCount: this.childThreadIds.size,
+    });
+    // The adopting attempt brings its own turn budget; the route's expiry was sized
+    // for whichever attempt registered it.
+    this.renew(this.ttlMs);
+    return lease;
+  }
+
+  private bindAttempt(attempt: CodexNativeHookRelayAttempt): CodexNativeHookRelayLease {
+    this.ttlMs = resolveCodexNativeHookRelayAttemptTtlMs(attempt);
+    this.hookTimeoutSec = attempt.options?.hookTimeoutSec;
+    const claim: CodexNativeHookRelayAttemptClaim = { attempt, detachAbort: () => undefined };
+    this.attemptClaim = claim;
+    const binding = {
+      ...codexNativeHookRelayAttemptBinding(attempt),
+      // Core reads this signal per invocation, so route release cancels every
+      // attempt's hook work while the attempt's own cancellation reaches only the
+      // invocations it started. Retiring the claim swaps it back to the route
+      // signal, which is what keeps a retired attempt's later abort off surviving
+      // workers.
+      signal: AbortSignal.any([this.lifetimeAbortController.signal, attempt.signal]),
+    };
+    // The registration can die under a live route: a lapsed TTL is pruned by the next
+    // register/invoke, and a bridge record ownership change unregisters it outright.
+    // Re-register the same relay id and generation rather than adopt a corpse every
+    // later attempt would inherit, which strands the attempt and every worker whose
+    // frozen hook command names this id on fail-closed PreToolUse. Nothing is
+    // destroyed here: the record this replaces is already gone.
+    if (!this.relay.rebindAttempt(binding)) {
+      embeddedAgentLog.debug("Codex native hook relay registration re-registered", {
+        relayId: this.relayId,
+        runId: attempt.runId,
+      });
+      this.relay = registerCodexNativeHookRelay(attempt, this.relayId, {
+        ttlMs: this.ttlMs,
+        signal: this.lifetimeAbortController.signal,
+        onPreToolUseFailure: (failure) => this.reportPreToolUseFailure(failure),
+        allowedEvents: this.relay.allowedEvents,
+        preToolUseLoopDetection: this.frozenPreToolUseLoopDetection,
+      });
+      this.relay.rebindAttempt(binding);
+    }
+    this.attachAttemptAbort(claim);
+    const relay = this.relay;
+    const { unregister: _unregister, rebindAttempt: _rebindAttempt, ...fields } = relay;
+    return {
+      ...fields,
+      // Read through to the live registration: worker progress renews the route long
+      // after the lease was handed out, and the turn loop gates renewal on this value.
+      get expiresAtMs() {
+        return relay.expiresAtMs;
+      },
+      renew: (ttlMs?: number) => this.renew(ttlMs),
+      acquireChild: (childThreadId: string) => this.acquireChild(childThreadId),
+      releaseParent: (options?: { delay?: boolean }) => this.releaseAttempt(claim, options),
+    };
+  }
+
+  private reportPreToolUseFailure(failure: CodexNativePreToolUseFailure): void | Promise<void> {
+    const claim = this.attemptClaim;
+    if (claim) {
+      return claim.attempt.onPreToolUseFailure(failure);
+    }
+    // No attempt owns this worker's denial any more. Codex never projects a native
+    // pre-tool failure as a tool item, so record it here or it ends in silence. The
+    // registration carries the attempt facts, so a retired claim loses no provenance.
+    emitCodexNativePreToolUseFailureDiagnostic({
+      agentId: this.relay.agentId,
+      sessionId: this.relay.sessionId,
+      sessionKey: this.relay.sessionKey,
+      runId: this.relay.runId,
+      failure,
+    });
+  }
+
+  /**
+   * An aborted run must still cancel its own in-flight hook work, so the abort
+   * drops that attempt's claim immediately. Workers keep the route alive through
+   * their own claims; the route only aborts once nothing holds it.
+   */
+  private attachAttemptAbort(claim: CodexNativeHookRelayAttemptClaim): void {
+    const { signal } = claim.attempt;
+    const onAbort = () => this.releaseAttempt(claim);
+    signal.addEventListener("abort", onAbort, { once: true });
+    claim.detachAbort = () => signal.removeEventListener("abort", onAbort);
+    if (signal.aborted) {
+      onAbort();
+    }
+  }
+
+  private hasClaims(): boolean {
+    return this.attemptClaim !== undefined || this.childThreadIds.size > 0;
+  }
+
+  private renew(ttlMs?: number): void {
+    if (this.released || !this.hasClaims()) {
+      return;
+    }
+    // Renewal deliberately never self-heals; `bindAttempt` owns that repair. Only an
+    // attempt carries the routing facts a fresh registration needs, and a worker-only
+    // route whose registration died is either in a persistently failing state-DB
+    // regime or had its relay id taken over by another owner that now answers it.
+    this.relay.renew(ttlMs);
+  }
+
+  private acquireChild(childThreadIdInput: string): (() => void) | undefined {
+    const childThreadId = childThreadIdInput.trim();
+    // A released route grants nothing. Report that instead of handing back a no-op
+    // release, so the caller retries against the live successor route rather than
+    // latching a corpse that leaves the worker permanently unclaimable.
+    if (!childThreadId || this.released || this.childThreadIds.has(childThreadId)) {
+      return undefined;
+    }
+    this.cancelPendingUnregister?.();
+    this.cancelPendingUnregister = undefined;
+    this.childThreadIds.add(childThreadId);
+    this.scheduleRenewal();
+    let acquired = true;
+    return () => {
+      if (!acquired) {
+        return;
+      }
+      acquired = false;
+      this.childThreadIds.delete(childThreadId);
+      if (this.childThreadIds.size === 0) {
+        this.clearRenewal();
+        if (!this.attemptClaim) {
+          this.requestFinalRelease(true);
+        }
+      }
+    };
+  }
+
+  private releaseAttempt(
+    claim: CodexNativeHookRelayAttemptClaim,
+    options: { delay?: boolean } = {},
+  ): void {
+    // Attempt-scoped release. A superseded attempt's cleanup only reaches here after
+    // several awaits (`run-attempt-cleanup.ts`), by which time a newer attempt may own
+    // the route, so a stale claim must be a no-op rather than unclaim a live parent.
+    if (this.released || this.attemptClaim !== claim) {
+      return;
+    }
+    this.retireAttemptClaim();
+    if (this.childThreadIds.size === 0) {
+      this.requestFinalRelease(options.delay === true);
+    }
+  }
+
+  /**
+   * Hands the registration back to the route. Descendants inherit the hook command but
+   * not the attempt's turn lifetime, so the relay drops that attempt's cancellation
+   * here; its failure sink goes with the claim and later denials become diagnostics.
+   */
+  private retireAttemptClaim(): void {
+    const claim = this.attemptClaim;
+    if (!claim) {
+      return;
+    }
+    this.attemptClaim = undefined;
+    claim.detachAbort();
+    this.relay.rebindAttempt({
+      ...codexNativeHookRelayAttemptBinding(claim.attempt),
+      signal: this.lifetimeAbortController.signal,
+    });
+  }
+
+  private requestFinalRelease(delay: boolean): void {
+    if (this.released || this.hasClaims()) {
+      return;
+    }
+    if (!delay) {
+      this.releaseNow("codex_native_hook_relay_released");
+      return;
+    }
+    if (this.cancelPendingUnregister) {
+      return;
+    }
+    this.cancelPendingUnregister = scheduleCodexNativeHookRelayUnregister({
+      relay: { unregister: () => this.relay.unregister() },
+      hookTimeoutSec: this.hookTimeoutSec,
+      beforeUnregister: () => {
+        this.cancelPendingUnregister = undefined;
+        this.lifetimeAbortController.abort("codex_native_hook_relay_released");
+        this.finalizeState("codex_native_hook_relay_released_delayed");
+      },
+    });
+  }
+
+  private scheduleRenewal(): void {
+    if (this.renewalTimer || this.released || this.childThreadIds.size === 0) {
+      return;
+    }
+    const delayMs = Math.max(1, Math.min(5 * 60_000, Math.floor(this.ttlMs / 2)));
+    this.renewalTimer = setTimeout(() => {
+      this.renewalTimer = undefined;
+      if (this.released || this.childThreadIds.size === 0) {
+        return;
+      }
+      this.renew(this.ttlMs);
+      this.scheduleRenewal();
+    }, delayMs);
+    this.renewalTimer.unref();
+  }
+
+  private clearRenewal(): void {
+    if (!this.renewalTimer) {
+      return;
+    }
+    clearTimeout(this.renewalTimer);
+    this.renewalTimer = undefined;
+  }
+
+  private releaseNow(reason: string): void {
+    this.cancelPendingUnregister?.();
+    this.cancelPendingUnregister = undefined;
+    this.lifetimeAbortController.abort(reason);
+    this.relay.unregister();
+    this.finalizeState(reason);
+  }
+
+  private finalizeState(reason: string): void {
+    if (this.released) {
+      return;
+    }
+    this.released = true;
+    embeddedAgentLog.debug("Codex native hook relay route released", {
+      relayId: this.relayId,
+      reason,
+    });
+    this.clearRenewal();
+    // Drop the listener without the retire rebind: the registration is gone.
+    this.attemptClaim?.detachAbort();
+    this.attemptClaim = undefined;
+    this.childThreadIds.clear();
+    if (codexNativeHookRelayOwners.get(this.relayId) === this) {
+      codexNativeHookRelayOwners.delete(this.relayId);
+    }
+  }
+
+  dispose(): void {
+    if (this.released) {
+      return;
+    }
+    this.releaseNow("codex_native_hook_relay_disposed");
+  }
+}
+
+const codexNativeHookRelayOwners = new Map<string, CodexNativeHookRelayRoute>();
+
+export function clearCodexNativeHookRelayOwnersForTests(): void {
+  for (const owner of codexNativeHookRelayOwners.values()) {
+    owner.dispose();
+  }
+  codexNativeHookRelayOwners.clear();
+}
+
+export const codexNativeHookRelayLeaseTesting = {
+  ownerCount: () => codexNativeHookRelayOwners.size,
+};
 
 /** Selects the native hook events Codex should install for the current approval mode. */
 export function resolveCodexNativeHookRelayEvents(params: {
@@ -228,18 +642,21 @@ export function resolveCodexNativeHookRelayTtlMs(params: {
   return Math.max(CODEX_NATIVE_HOOK_RELAY_MIN_TTL_MS, Math.floor(relayBudgetMs));
 }
 
-/** Builds a stable relay id scoped to the agent and session identity. */
+/** Builds the relay id every worker of one inherited hook generation names. */
 function buildCodexNativeHookRelayId(params: {
   agentId: string | undefined;
   sessionId: string;
   sessionKey: string | undefined;
+  generation: string;
 }): string {
   const hash = createHash("sha256");
-  hash.update("openclaw:codex:native-hook-relay:v1");
+  hash.update("openclaw:codex:native-hook-relay:v2");
   hash.update("\0");
   hash.update(params.agentId?.trim() || "");
   hash.update("\0");
   hash.update(params.sessionKey?.trim() || params.sessionId);
+  hash.update("\0");
+  hash.update(params.generation);
   return `codex-${hash.digest("hex").slice(0, 40)}`;
 }
 
@@ -264,7 +681,10 @@ const CODEX_SESSION_FLAGS_HOOK_SOURCE_PATHS = [
 
 /** Builds the Codex config overlay that installs trusted command hooks for relay events. */
 export function buildCodexNativeHookRelayConfig(params: {
-  relay: NativeHookRelayRegistrationHandle;
+  relay: Pick<
+    NativeHookRelayRegistrationHandle,
+    "shouldRelayEvent" | "toolMatcherForEvent" | "commandForEvent"
+  >;
   events?: readonly NativeHookRelayEvent[];
   hookTimeoutSec?: number;
   clearOmittedEvents?: boolean;

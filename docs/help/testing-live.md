@@ -424,6 +424,20 @@ OPENCLAW_LIVE_CODEX_HARNESS_AUTH=api-key \
   pnpm test:docker:live-codex-harness
 ```
 
+### Codex native subagent lifecycle probes
+
+- `extensions/codex/src/app-server/native-subagent-monitor.live.test.ts` —
+  detached native child recovery and completion delivery against the real
+  app-server binary. Enable: `OPENCLAW_LIVE_CODEX_NATIVE_SUBAGENT=1` (requires
+  `OPENAI_API_KEY`).
+- `extensions/codex/src/app-server/native-hook-relay.live.test.ts` — regression
+  proof for #111010/#118534: a detached native worker keeps reaching OpenClaw
+  policy through the native hook relay after its parent turn releases. Enable:
+  `OPENCLAW_LIVE_CODEX_NATIVE_HOOK_RELAY=1`. Uses the ambient Codex CLI ChatGPT
+  OAuth (`~/.codex/auth.json`, staged read-only); point `OPENCLAW_STATE_DIR` at
+  an isolated directory so live auth staging never reads the operator's real
+  state.
+
 ## Live: OpenAI repeated compaction
 
 - Goal: exercise the embedded OpenClaw `openai-responses` agent loop through at
